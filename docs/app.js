@@ -436,7 +436,7 @@ function doneText(data, elapsed) {
     if (data.cold) parts.push(`avvio container ${boot} s` + (t.comfy_start_s != null ? ` (ComfyUI ${Math.round(t.comfy_start_s)} s)` : ""));
   }
   if (data.m3_strength != null) parts.push(data.m3_strength > 0 ? `M3 ${data.m3_strength}${data.m3_applied ? "" : " NON verificata"}` : "M3 spenta");
-  if (data.lora_applied === false) parts.push("Turbo LoRA non verificata");
+  if (data.lora_applied === false) parts.push(data.model === "h3-eros-max" ? "M3 non verificata" : "Turbo LoRA non verificata");
   if (data.profile) parts.push(data.profile);
   if (data.steps != null) parts.push(`${data.steps} step`);
   if (data.sampler) parts.push(data.sampler);
