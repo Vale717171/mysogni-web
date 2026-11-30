@@ -199,7 +199,7 @@ function updateOptionFields() {
   const m3 = scope && scope.m3 ? scope.m3 : [];
   $("m3-field").hidden = m3.length === 0;
   fillSelect("m3", m3, (value, i) =>
-    value === 0 ? "spenta" : value.toFixed(1).replace(".", ",") + (i === 0 ? " (predefinita)" : "")
+    (value === 0 ? "spenta" : value.toFixed(1).replace(".", ",")) + (i === 0 ? " (predefinita)" : "")
   );
 }
 
@@ -211,6 +211,9 @@ function updateModelFields() {
   const steps = model && model.steps ? model.steps : [];
   $("steps-field").hidden = steps.length === 0;
   fillSelect("steps", steps, (n, i) => `${n} step` + (i === 0 ? " (predefinito)" : ""));
+  const samplers = model && model.samplers ? model.samplers : [];
+  $("sampler-field").hidden = samplers.length === 0;
+  fillSelect("sampler", samplers, (s, i) => s + (i === 0 ? " (predefinito)" : ""));
   updateOptionFields();
   $("model-note").textContent = model ? model.note : "";
 }
@@ -436,6 +439,7 @@ function doneText(data, elapsed) {
   if (data.lora_applied === false) parts.push("Turbo LoRA non verificata");
   if (data.profile) parts.push(data.profile);
   if (data.steps != null) parts.push(`${data.steps} step`);
+  if (data.sampler) parts.push(data.sampler);
   if (data.resolution) parts.push(data.resolution);
   if (data.seed != null) parts.push(`seed ${data.seed}`);
   if (data.cold != null) parts.push(data.cold ? "a freddo" : "a caldo");
@@ -526,6 +530,7 @@ $("job-form").addEventListener("submit", async (event) => {
   if (!$("m3-field").hidden) job.m3_strength = Number($("m3").value);
   if (!$("profile-field").hidden) job.profile = $("profile").value;
   if (!$("steps-field").hidden) job.steps = Number($("steps").value);
+  if (!$("sampler-field").hidden) job.sampler = $("sampler").value;
   if (!job.prompt) return;
 
   const submit = $("submit");

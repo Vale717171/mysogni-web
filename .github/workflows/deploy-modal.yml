@@ -31,6 +31,8 @@ jobs:
       MYSOGNI_ULTRAFAST_ENABLED: ${{ vars.MYSOGNI_ULTRAFAST_ENABLED || '0' }}
       # Famiglia BF16 (UltraFast BF16 e Quality): solo dopo aver scaricato i pesi BF16 in mysogni-gpu.
       MYSOGNI_BF16_ENABLED: ${{ vars.MYSOGNI_BF16_ENABLED || '0' }}
+      # 10Eros-Max beta5: solo dopo aver scaricato i pesi in mysogni-gpu (Volume minimax-h3-eros-models).
+      MYSOGNI_EROS_ENABLED: ${{ vars.MYSOGNI_EROS_ENABLED || '0' }}
       # Google Cloud: progetto e budget mensile dei crediti (stima del router); chiave nel secret GCP_ROUTER_KEY.
       MYSOGNI_GCP_PROJECT: ${{ vars.GCP_PROJECT }}
       MYSOGNI_GCP_REGION: ${{ vars.GCP_REGION }}

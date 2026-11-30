@@ -8,6 +8,7 @@ Modelli:
 Pubblicazione: `modal deploy backend/modal_app.py` (lo fa GitHub Actions a ogni push su main).
 """
 
+import math
 import os
 import time
 from pathlib import Path
@@ -21,6 +22,10 @@ RETENTION_DAYS = 7
 ALLOWED_DURATIONS = {5, 10, 15}
 PRISM_RESOLUTIONS = {"1344x768": (1344, 768), "896x512": (896, 512)}
 ULTRAFAST_RESOLUTIONS = {"896x512": (896, 512), "672x384": (672, 384)}
+EROS_RESOLUTIONS = {"896x512": (896, 512), "1344x768": (1344, 768)}
+EROS_STEPS = [8, 6, 4]  # il primo è il predefinito
+EROS_SAMPLERS = ["euler", "res_multistep", "lcm"]  # il primo è il predefinito
+EROS_M3_CHOICES = [0.0, 0.2, 0.4, 0.6]  # il primo è il predefinito (spenta)
 M3_CHOICES = [0.6, 1.0, 0.0]  # il primo è il predefinito
 ALLOWED_ORIGINS = [
     "https://vale717171.github.io",
@@ -32,6 +37,8 @@ GPU_ENABLED = os.environ.get("MYSOGNI_GPU_ENABLED", "0") == "1"
 ULTRAFAST_ENABLED = GPU_ENABLED and os.environ.get("MYSOGNI_ULTRAFAST_ENABLED", "0") == "1"
 # Famiglia BF16 (UltraFast BF16 e Quality): richiede i pesi BF16 (workflow "Scarica i pesi BF16" in mysogni-gpu).
 BF16_ENABLED = GPU_ENABLED and os.environ.get("MYSOGNI_BF16_ENABLED", "0") == "1"
+# 10Eros-Max beta5: richiede i pesi nel Volume minimax-h3-eros-models (workflow "Scarica i pesi 10Eros-Max (solo CPU)").
+EROS_ENABLED = GPU_ENABLED and os.environ.get("MYSOGNI_EROS_ENABLED", "0") == "1"
 
 # Screenwriter: modello linguistico via Cheaper Inference (API compatibile OpenAI), sempre con zero data retention.
 LLM_BASE_URL = os.environ.get("MYSOGNI_LLM_BASE_URL") or "https://api.cheaperinference.com/v1"
@@ -66,6 +73,7 @@ web_image = (
             "MYSOGNI_GPU_ENABLED": "1" if GPU_ENABLED else "0",
             "MYSOGNI_ULTRAFAST_ENABLED": "1" if ULTRAFAST_ENABLED else "0",
             "MYSOGNI_BF16_ENABLED": "1" if BF16_ENABLED else "0",
+            "MYSOGNI_EROS_ENABLED": "1" if EROS_ENABLED else "0",
             "MYSOGNI_LLM_BASE_URL": LLM_BASE_URL,
             "MYSOGNI_LLM_MODEL": LLM_MODEL,
             "MYSOGNI_LLM_MODELS": ",".join(LLM_MODELS),
@@ -113,8 +121,14 @@ GPU_MODELS = {
             {"id": "fast4", "label": "Velocissima · LightX2V 4 step", "resolutions": ["1344x768"]},
         ],
     },
+    "h3-eros-max": {
+        "cls": "ErosMax", "switch": "eros", "label": "10Eros-Max beta5 (GPU)",
+        "note": "BF16 con Turbo 8 step integrata, encoder NVFP4, LoRA M3 opzionale (0 oppure 0,2–0,6); mai misurato su Modal.",
+        "resolutions": EROS_RESOLUTIONS, "steps": EROS_STEPS, "samplers": EROS_SAMPLERS, "m3": EROS_M3_CHOICES,
+    },
 }
-SWITCHES = {"gpu": lambda: GPU_ENABLED, "ultrafast": lambda: ULTRAFAST_ENABLED, "bf16": lambda: BF16_ENABLED}
+SWITCHES = {"gpu": lambda: GPU_ENABLED, "ultrafast": lambda: ULTRAFAST_ENABLED,
+            "bf16": lambda: BF16_ENABLED, "eros": lambda: EROS_ENABLED}
 
 
 def available_models() -> list[dict]:
@@ -124,9 +138,11 @@ def available_models() -> list[dict]:
             continue
         entry = {"id": model_id, "label": spec["label"], "note": spec["note"], "resolutions": list(spec["resolutions"])}
         if spec.get("m3"):
-            entry["m3"] = M3_CHOICES
+            entry["m3"] = spec["m3"] if isinstance(spec["m3"], list) else M3_CHOICES
         if spec.get("steps"):
             entry["steps"] = spec["steps"]
+        if spec.get("samplers"):
+            entry["samplers"] = spec["samplers"]
         if spec.get("profiles"):
             entry["profiles"] = [
                 {"id": p["id"], "label": p["label"], "resolutions": p.get("resolutions", list(spec["resolutions"])),
@@ -241,6 +257,7 @@ def api():
         m3_strength: float | None = None
         profile: str | None = None
         steps: int | None = None
+        sampler: str | None = None
         seed: int | None = None
 
     class ScreenwriterRequest(BaseModel):
@@ -259,6 +276,7 @@ def api():
             "gpu_enabled": GPU_ENABLED,
             "ultrafast_enabled": ULTRAFAST_ENABLED,
             "bf16_enabled": BF16_ENABLED,
+            "eros_enabled": EROS_ENABLED,
             "models": available_models(),
             "screenwriter": {"enabled": bool(llm_key), "model": LLM_MODEL, "models": LLM_MODELS,
                              "prompt": _prompt_source()},
@@ -381,21 +399,33 @@ def api():
         if resolution not in resolutions:
             raise HTTPException(400, f"Risoluzione non ammessa: {resolution}")
         config["width"], config["height"] = (int(v) for v in resolution.split("x"))
-        m3_allowed = bool((profile or entry).get("m3"))
-        if m3_allowed:
-            m3 = M3_CHOICES[0] if req.m3_strength is None else req.m3_strength
-            if not 0 <= m3 <= 2:
+        m3_choices = (profile or entry).get("m3")
+        if m3_choices:
+            m3 = m3_choices[0] if req.m3_strength is None else req.m3_strength
+            if not math.isfinite(m3):
+                raise HTTPException(400, "Intensità M3 non valida")
+            if req.model == "h3-eros-max":
+                if m3 != 0 and not 0.2 <= m3 <= 0.6:
+                    raise HTTPException(400, "Intensità M3 10Eros: 0 oppure da 0,2 a 0,6")
+            elif not 0 <= m3 <= 2:
                 raise HTTPException(400, "Intensità M3: da 0 a 2")
             config["m3_strength"] = m3
         elif req.m3_strength:
             raise HTTPException(400, "La LoRA M3 non è prevista per questo modello o profilo")
         if entry.get("steps"):
-            steps = req.steps or entry["steps"][0]
+            steps = entry["steps"][0] if req.steps is None else req.steps
             if steps not in entry["steps"]:
                 raise HTTPException(400, f"Step non ammessi: {steps}")
             config["steps"] = steps
-        elif req.steps:
+        elif req.steps is not None:
             raise HTTPException(400, "Questo modello non ha la scelta degli step")
+        if entry.get("samplers"):
+            sampler = entry["samplers"][0] if req.sampler is None else req.sampler
+            if sampler not in entry["samplers"]:
+                raise HTTPException(400, f"Sampler non ammesso: {sampler}")
+            config["sampler"] = sampler
+        elif req.sampler:
+            raise HTTPException(400, "Questo modello non ha la scelta del sampler")
         limit = 2**31 if req.model == "h3-prism" else 2**32
         if req.seed is not None and req.seed >= limit:
             raise HTTPException(400, f"Seed: da 0 a {limit - 1}")
