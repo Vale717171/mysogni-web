@@ -190,5 +190,50 @@ class RouterErosTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 400)
 
 
+class ModalBillingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _install_stubs()
+        backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+
+    def _load(self, credit=""):
+        os.environ["MYSOGNI_MODAL_CREDIT_USD"] = credit
+        sys.modules.pop("modal_billing", None)
+        return importlib.import_module("modal_billing")
+
+    def test_crediti_rimasti(self):
+        from datetime import datetime, UTC
+        from decimal import Decimal
+
+        mb = self._load()
+        out = mb.summarize(Decimal("11.604"), Decimal("0"), {"Plan credits": Decimal("-11.60"), "Volumi": Decimal("0")},
+                           datetime(2026, 12, 3, 5, 0, tzinfo=UTC))
+        self.assertEqual(out["credit_usd"], 30.0)
+        self.assertEqual(out["spent_usd_month"], 11.6)
+        self.assertEqual(out["credits_usd_left"], 18.4)
+        self.assertEqual(out["billed_usd_month"], 0.0)
+        self.assertEqual(out["adjustments"], {"Plan credits": -11.6})
+        self.assertEqual(out["as_of"], "2026-12-03T05:00Z")
+
+    def test_crediti_esauriti_e_credito_personalizzato(self):
+        from datetime import datetime, UTC
+        from decimal import Decimal
+
+        mb = self._load("5")
+        out = mb.summarize(Decimal("7.5"), Decimal("2.5"), {}, datetime(2026, 12, 3, tzinfo=UTC))
+        self.assertEqual(out["credits_usd_left"], 0.0)
+        self.assertEqual(out["billed_usd_month"], 2.5)
+
+    def test_errore_non_rompe_health(self):
+        mb = self._load()
+        mb._fetch = lambda now: (_ for _ in ()).throw(RuntimeError("permesso negato"))
+        out = mb.status(force=True)
+        self.assertFalse(out["enabled"])
+        self.assertIn("permesso negato", out["error"])
+        self.assertIs(mb.status(), out)  # in cache: niente nuova chiamata
+
+
 if __name__ == "__main__":
     unittest.main()

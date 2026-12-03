@@ -250,6 +250,20 @@ async function loadModels() {
       const left = gcp.credits_eur_left != null ? ` · crediti rimasti ~${gcp.credits_eur_left.toFixed(2)} €` : "";
       credits.textContent = `Google: spesi ~${(gcp.spent_usd_month || 0).toFixed(2)} di ${gcp.budget_usd} $ questo mese${left} (stima)`;
     }
+    // Modal: spesa del mese e crediti rimasti, letti dalla fatturazione di Modal (aggiornata con qualche ritardo).
+    const bill = data.modal_billing;
+    const modalCredits = $("modal-credits");
+    modalCredits.hidden = !bill;
+    if (bill && bill.enabled) {
+      const money = (v) => v.toFixed(2).replace(".", ",");
+      const time = new Date(bill.as_of.replace("Z", ":00Z")).toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
+      const paid = bill.billed_usd_month > 0 ? ` · a pagamento ${money(bill.billed_usd_month)} $` : "";
+      modalCredits.textContent =
+        `Modal: crediti rimasti ${money(bill.credits_usd_left)} di ${money(bill.credit_usd)} $ · spesi ${money(bill.spent_usd_month)} $ questo mese${paid} (ore ${time})`;
+      modalCredits.classList.toggle("warn", bill.credits_usd_left < 5);
+    } else if (bill) {
+      modalCredits.textContent = `Modal: spesa non disponibile (${bill.error || "errore"})`;
+    }
     if (!gcp.enabled && $("backend").value === "google") $("backend").value = "auto";
     $("backend").querySelector('option[value="auto"]').textContent =
       gcp.enabled && gcp.auto ? "Automatico (prima Google, poi Modal)" : "Automatico (Modal)";
@@ -477,7 +491,7 @@ async function poll(card, record, failingSince = null, showNow = true) {
     const text = doneText(data, record.finished ? null : elapsed);
     saveJob({ ...record, status: "done", text, finished: record.finished || Date.now() });
     renderMeta(card, job, text);
-    if (data.backend === "google" && !record.finished) loadModels(); // aggiorna spesa e crediti
+    if (!data.fake && !record.finished) loadModels(); // aggiorna spesa e crediti (Google e Modal)
     if (showNow) {
       try {
         await showVideo(card, record.id);

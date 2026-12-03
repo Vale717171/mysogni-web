@@ -96,6 +96,7 @@ button.link {
 .row { display: flex; gap: 12px; flex-wrap: wrap; }
 
 .hint { font-size: 13px; color: var(--muted); }
+.hint.warn { color: #b45309; font-weight: 600; }
 
 .status { font-size: 13px; min-height: 1em; }
 .status.error, .job .error { color: var(--error); }

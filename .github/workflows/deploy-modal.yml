@@ -41,6 +41,8 @@ jobs:
       MYSOGNI_GCP_AUTO: ${{ vars.GCP_AUTO }}
       # Saldo di partenza per il contatore dei crediti nella pagina: "<euro>@<AAAA-MM-GG>+<accredito mensile>".
       MYSOGNI_GCP_CREDITS: ${{ vars.GCP_CREDITS }}
+      # Credito mensile del piano Modal in dollari, per i crediti rimasti nella pagina (predefinito 30, Starter).
+      MYSOGNI_MODAL_CREDIT_USD: ${{ vars.MODAL_CREDIT_USD }}
       GCP_ROUTER_KEY: ${{ secrets.GCP_ROUTER_KEY }}
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +68,13 @@ jobs:
           printf 'GCP_KEY_B64=%s\n' "$VALUE" > "$RUNNER_TEMP/gcp.env"
           modal secret create mysogni-web-gcp --from-dotenv "$RUNNER_TEMP/gcp.env" --force > /dev/null
           rm -f "$RUNNER_TEMP/gcp.env"
+      - name: Aggiorna le credenziali per leggere la fatturazione Modal
+        run: |
+          # Stesso token del deploy: il router lo usa solo per Workspace.billing.summary (spesa e crediti del mese).
+          umask 077
+          printf 'BILLING_TOKEN_ID=%s\nBILLING_TOKEN_SECRET=%s\n' "$MODAL_TOKEN_ID" "$MODAL_TOKEN_SECRET" > "$RUNNER_TEMP/billing.env"
+          modal secret create mysogni-web-billing --from-dotenv "$RUNNER_TEMP/billing.env" --force > /dev/null
+          rm -f "$RUNNER_TEMP/billing.env"
       - name: Aggiorna la chiave dello screenwriter su Modal
         run: |
           # Se il secret manca, lo screenwriter resta spento ma il resto si pubblica lo stesso.
