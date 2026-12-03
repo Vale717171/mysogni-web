@@ -61,6 +61,8 @@ GCP = {
     "MYSOGNI_GCP_AUTO": os.environ.get("MYSOGNI_GCP_AUTO", ""),
     "MYSOGNI_GCP_CREDITS": os.environ.get("MYSOGNI_GCP_CREDITS", ""),
 }
+# Credito mensile del piano Modal, per calcolare i crediti rimasti (Starter con carta: 30 $).
+MODAL_CREDIT = os.environ.get("MYSOGNI_MODAL_CREDIT_USD", "") or "30"
 # Configurazione privata (system prompt dello screenwriter), scritta dal workflow del repository privato mysogni-gpu.
 private_config = modal.Volume.from_name("mysogni-private-config", create_if_missing=True)
 
@@ -77,10 +79,12 @@ web_image = (
             "MYSOGNI_LLM_BASE_URL": LLM_BASE_URL,
             "MYSOGNI_LLM_MODEL": LLM_MODEL,
             "MYSOGNI_LLM_MODELS": ",".join(LLM_MODELS),
+            "MYSOGNI_MODAL_CREDIT_USD": MODAL_CREDIT,
         }
     )
     .add_local_file(Path(__file__).parent / "screenwriter.py", "/root/screenwriter.py")
     .add_local_file(Path(__file__).parent / "google_backend.py", "/root/google_backend.py")
+    .add_local_file(Path(__file__).parent / "modal_billing.py", "/root/modal_billing.py")
 )
 fake_worker_image = modal.Image.debian_slim(python_version="3.12").apt_install("ffmpeg")
 
@@ -212,7 +216,7 @@ def _cleanup_old_outputs() -> None:
     image=web_image,
     volumes={OUTPUT_DIR: outputs, "/config": private_config},
     secrets=[modal.Secret.from_name("mysogni-web-auth"), modal.Secret.from_name("mysogni-web-llm"),
-             modal.Secret.from_name("mysogni-web-gcp")],
+             modal.Secret.from_name("mysogni-web-gcp"), modal.Secret.from_name("mysogni-web-billing")],
     timeout=120,
     # Router non prelazionabile: una prelazione a metà richiesta dava "500 Container terminated due to preemption".
     # Costa 3 volte la tariffa CPU/RAM, su un router che consuma centesimi al mese.
@@ -224,6 +228,7 @@ def api():
     import hmac
 
     import google_backend
+    import modal_billing
 
     google = google_backend.Google(google_store)
     import random
@@ -289,6 +294,8 @@ def api():
                 "credits_eur_left": google.credits_left() if google_backend.enabled() else None,
                 "spent_usd_month": google.spent_usd() if google_backend.enabled() else 0,
             },
+            # Spesa del mese e crediti rimasti su Modal, dalla fatturazione di Modal (cache di 5 minuti).
+            "modal_billing": modal_billing.status(),
         }
 
     def _reload_config() -> None:
