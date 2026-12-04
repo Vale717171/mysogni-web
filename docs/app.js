@@ -175,6 +175,17 @@ $("test-settings").addEventListener("click", async () => {
 // --- Modelli ---
 
 let models = [];
+let googleInfo = {};
+
+// Google Cloud solo per i modelli portati su Cloud Run (elenco da /health); per gli altri torna su Automatico.
+// Anche disabled, perché Safari ignora hidden sulle <option>.
+function updateBackendChoice() {
+  const ok = Boolean(googleInfo.enabled) && (googleInfo.models || []).includes($("model").value);
+  const googleOption = $("backend").querySelector('option[value="google"]');
+  googleOption.hidden = !ok;
+  googleOption.disabled = !ok;
+  if (!ok && $("backend").value === "google") $("backend").value = "auto";
+}
 
 function fillSelect(id, values, label) {
   $(id).replaceChildren(
@@ -216,6 +227,7 @@ function updateModelFields() {
   fillSelect("sampler", samplers, (s, i) => s + (i === 0 ? " (predefinito)" : ""));
   updateOptionFields();
   $("model-note").textContent = model ? model.note : "";
+  updateBackendChoice();
 }
 
 async function loadModels() {
@@ -236,10 +248,10 @@ async function loadModels() {
     // Finché l'utente non sceglie, si propone il primo modello dell'elenco (il più adatto secondo il backend).
     if (select.dataset.touched && models.some((m) => m.id === current)) select.value = current;
     else if (models.length) select.value = models[0].id;
-    updateModelFields();
     const gcp = data.google || {};
+    googleInfo = gcp;
+    updateModelFields();
     const googleOption = $("backend").querySelector('option[value="google"]');
-    googleOption.hidden = !gcp.enabled;
     googleOption.textContent = gcp.enabled
       ? `Google Cloud (${(gcp.spent_usd_month || 0).toFixed(2)} di ${gcp.budget_usd} $ questo mese)`
       : "Google Cloud";
@@ -264,7 +276,6 @@ async function loadModels() {
     } else if (bill) {
       modalCredits.textContent = `Modal: spesa non disponibile (${bill.error || "errore"})`;
     }
-    if (!gcp.enabled && $("backend").value === "google") $("backend").value = "auto";
     $("backend").querySelector('option[value="auto"]').textContent =
       gcp.enabled && gcp.auto ? "Automatico (prima Google, poi Modal)" : "Automatico (Modal)";
     const writer = data.screenwriter || {};
