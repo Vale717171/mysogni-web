@@ -8,8 +8,11 @@ Modelli:
 Pubblicazione: `modal deploy backend/modal_app.py` (lo fa GitHub Actions a ogni push su main).
 """
 
+import base64
 import math
 import os
+import struct
+import tempfile
 import time
 from pathlib import Path
 
@@ -27,6 +30,13 @@ EROS_STEPS = [8, 6, 4]  # il primo è il predefinito
 EROS_SAMPLERS = ["euler", "res_multistep", "lcm"]  # il primo è il predefinito
 EROS_M3_CHOICES = [0.0, 0.2, 0.4, 0.6]  # il primo è il predefinito (spenta)
 M3_CHOICES = [0.6, 1.0, 0.0]  # il primo è il predefinito
+FIRST_FRAME_SIZE = (1344, 768)
+FIRST_FRAME_MAX_BYTES = 3 * 1024 * 1024
+FIRST_FRAME_MAX_B64 = 4_200_000
+_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
 ALLOWED_ORIGINS = [
     "https://vale717171.github.io",
 ]
@@ -96,7 +106,7 @@ GPU_MODELS = {
     "h3-turbo-bf16": {
         "cls": "TurboBF16", "switch": "bf16", "label": "H3 UltraFast BF16 (GPU)",
         "note": "Profili di MySogni: C = Turbo v4 8 step + M3, B = 8 step, A = 6 step. Encoder NVFP4. Mai misurato su Modal.",
-        "resolutions": ULTRAFAST_RESOLUTIONS,
+        "resolutions": ULTRAFAST_RESOLUTIONS, "i2v": True,
         "profiles": [
             {"id": "turbo8-m3", "label": "C · 8 step + M3", "m3": True},
             {"id": "turbo8", "label": "B · 8 step"},
@@ -128,7 +138,7 @@ GPU_MODELS = {
     "h3-eros-max": {
         "cls": "ErosMax", "switch": "eros", "label": "10Eros-Max beta5 (GPU)",
         "note": "BF16 con Turbo 8 step integrata, encoder NVFP4, LoRA M3 opzionale (0 oppure 0,2–0,6); mai misurato su Modal.",
-        "resolutions": EROS_RESOLUTIONS, "steps": EROS_STEPS, "samplers": EROS_SAMPLERS, "m3": EROS_M3_CHOICES,
+        "resolutions": EROS_RESOLUTIONS, "steps": EROS_STEPS, "samplers": EROS_SAMPLERS, "m3": EROS_M3_CHOICES, "i2v": True,
     },
 }
 SWITCHES = {"gpu": lambda: GPU_ENABLED, "ultrafast": lambda: ULTRAFAST_ENABLED,
@@ -140,7 +150,13 @@ def available_models() -> list[dict]:
     for model_id, spec in GPU_MODELS.items():
         if not SWITCHES[spec["switch"]]():
             continue
-        entry = {"id": model_id, "label": spec["label"], "note": spec["note"], "resolutions": list(spec["resolutions"])}
+        entry = {
+            "id": model_id,
+            "label": spec["label"],
+            "note": spec["note"],
+            "resolutions": list(spec["resolutions"]),
+            "i2v": bool(spec.get("i2v")),
+        }
         if spec.get("m3"):
             entry["m3"] = spec["m3"] if isinstance(spec["m3"], list) else M3_CHOICES
         if spec.get("steps"):
@@ -160,34 +176,113 @@ def available_models() -> list[dict]:
             "label": "Video di prova (gratuito)",
             "note": "Barre colorate generate su CPU: serve a collaudare il percorso.",
             "resolutions": [],
+            "i2v": True,
         }
     )
     return models
 
 
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Legge (width, height) dall'header SOF di un JPEG e verifica SOI/EOI."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise ValueError("L'immagine deve essere un JPEG valido")
+    if not data.rstrip(b"\x00\r\n\t ").endswith(b"\xff\xd9"):
+        raise ValueError("Immagine JPEG troncata o non valida")
+    pos = 2
+    end = len(data)
+    while pos < end:
+        if data[pos] != 0xFF:
+            raise ValueError("Immagine JPEG corrotta")
+        while pos < end and data[pos] == 0xFF:
+            pos += 1
+        if pos >= end:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        if pos + 2 > end:
+            raise ValueError("Immagine JPEG troncata")
+        seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > end:
+            raise ValueError("Immagine JPEG con segmento non valido")
+        if marker in _SOF_MARKERS:
+            if seg_len < 7:
+                raise ValueError("Immagine JPEG con intestazione SOF non valida")
+            height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
+            return width, height
+        pos += seg_len
+    raise ValueError("Immagine JPEG senza intestazione dimensioni")
+
+
+def decode_first_frame(encoded: str) -> bytes:
+    """Decodifica e verifica un'immagine JPEG base64 1344x768 entro 3 MB."""
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise ValueError("Immagine non valida")
+    cleaned = encoded.strip()
+    if len(cleaned) > FIRST_FRAME_MAX_B64:
+        raise ValueError("Immagine troppo grande: massimo 3 MB")
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except Exception:
+        raise ValueError("Immagine base64 non valida")
+    if not raw:
+        raise ValueError("Immagine vuota")
+    if len(raw) > FIRST_FRAME_MAX_BYTES:
+        raise ValueError("Immagine troppo grande: massimo 3 MB")
+    size = _jpeg_dimensions(raw)
+    if size != FIRST_FRAME_SIZE:
+        raise ValueError(f"L'immagine deve essere {FIRST_FRAME_SIZE[0]}×{FIRST_FRAME_SIZE[1]} (ricevuta {size[0]}×{size[1]})")
+    return raw
+
+
 @app.function(image=fake_worker_image, volumes={OUTPUT_DIR: outputs}, timeout=600)
-def generate(prompt: str, duration: int, model: str, seed: int | None) -> dict:
-    """Video di prova: nessuna GPU."""
+def generate(prompt: str, duration: int, model: str, seed: int | None, first_frame: bytes | None = None) -> dict:
+    """Video di prova: nessuna GPU. Con first_frame usa l'immagine come contenuto del video."""
     import subprocess
 
     started = time.time()
     call_id = modal.current_function_call_id()
     out_path = Path(OUTPUT_DIR) / f"{call_id}.mp4"
+    mode = "i2v" if first_frame is not None else "t2v"
 
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"testsrc2=duration={duration}:size=384x384:rate=24",
-            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast",
-            str(out_path),
-        ],
-        check=True,
-    )
+    if first_frame is not None:
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp.write(first_frame)
+                tmp_path = Path(tmp.name)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-loop", "1", "-i", str(tmp_path),
+                    "-t", str(duration), "-vf", "scale=672:384", "-r", "24",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+                    str(out_path),
+                ],
+                check=True,
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    else:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"testsrc2=duration={duration}:size=384x384:rate=24",
+                "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+                str(out_path),
+            ],
+            check=True,
+        )
     outputs.commit()
 
     return {
         "fake": True,
         "model": "test",
+        "mode": mode,
         "duration": duration,
         "seed": seed,
         "bytes": out_path.stat().st_size,
@@ -264,6 +359,7 @@ def api():
         steps: int | None = None
         sampler: str | None = None
         seed: int | None = None
+        first_frame: str | None = None
 
     class ScreenwriterRequest(BaseModel):
         idea: str = Field(min_length=1, max_length=4000)
@@ -374,8 +470,9 @@ def api():
 
     @web.post("/jobs")
     def create_job(req: JobRequest):
-        model_ids = {m["id"] for m in available_models()}
-        if req.model not in model_ids:
+        models = available_models()
+        entry = next((m for m in models if m["id"] == req.model), None)
+        if entry is None:
             raise HTTPException(400, f"Modello non disponibile: {req.model}")
         if req.duration not in ALLOWED_DURATIONS:
             raise HTTPException(400, f"Durata non ammessa: {req.duration}")
@@ -383,14 +480,27 @@ def api():
             raise HTTPException(400, f"Backend non valido: {req.backend}")
         if req.seed is not None and not 0 <= req.seed < 2**63:
             raise HTTPException(400, "Seed non valido")
+        first_frame_bytes = None
+        if req.first_frame is not None:
+            if req.backend != "modal":
+                raise HTTPException(400, "Immagine -> video disponibile solo con backend Modal")
+            if not entry.get("i2v"):
+                raise HTTPException(400, f"Il modello {req.model} non supporta immagine -> video")
+            try:
+                first_frame_bytes = decode_first_frame(req.first_frame)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+        mode = "i2v" if first_frame_bytes is not None else "t2v"
         _cleanup_old_outputs()
 
         if req.model == "test":
-            call = generate.spawn(req.prompt, req.duration, req.model, req.seed)
-            return {"job_id": call.object_id, "backend": "modal", "model": "test"}
+            if first_frame_bytes is not None:
+                call = generate.spawn(req.prompt, req.duration, req.model, req.seed, first_frame_bytes)
+            else:
+                call = generate.spawn(req.prompt, req.duration, req.model, req.seed)
+            return {"job_id": call.object_id, "backend": "modal", "model": "test", "mode": mode}
 
         spec = GPU_MODELS[req.model]
-        entry = next(m for m in available_models() if m["id"] == req.model)
         config = {"prompt": req.prompt, "duration": req.duration}
         profile = None
         if entry.get("profiles"):
@@ -458,8 +568,11 @@ def api():
                     raise HTTPException(502, str(exc)[:400])
                 # "auto": rifiuto esplicito di Google (GPU, quota, tetto di spesa, credenziali): si passa a Modal.
         worker = modal.Cls.from_name(GPU_APP_NAME, spec["cls"])
-        call = worker().generate.spawn(config)
-        return {"job_id": call.object_id, "backend": "modal", "model": req.model, "seed": config["seed"]}
+        if first_frame_bytes is not None:
+            call = worker().generate.spawn(config, first_frame_bytes)
+        else:
+            call = worker().generate.spawn(config)
+        return {"job_id": call.object_id, "backend": "modal", "model": req.model, "seed": config["seed"], "mode": mode}
 
     @web.get("/jobs/{job_id}")
     def job_status(job_id: str):
