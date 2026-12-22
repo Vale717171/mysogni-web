@@ -1,7 +1,9 @@
 """Test unitari per il router mysogni-web (eseguibili offline senza dipendenze esterne)."""
 
+import asyncio
 import base64
 import importlib
+import json
 import os
 import struct
 import sys
@@ -294,38 +296,215 @@ class RouterI2VTests(unittest.TestCase):
         self.assertEqual(gpu_calls, [])
         self.assertEqual(test_calls, [])
 
-        # ErosMax e TurboBF16 con immagine: 2 argomenti a spawn, niente first_frame in config
+        # ErosMax e TurboBF16 con immagine: 2 argomenti a spawn, niente first_frame in config, riga allineamento aggiunta
         res_eros = create_job(req_cls(prompt="hello", duration=5, model="h3-eros-max", backend="modal", first_frame=jpeg_b64))
         self.assertEqual(res_eros["mode"], "i2v")
         cls_name, args = gpu_calls[-1]
         self.assertEqual(cls_name, "ErosMax")
         self.assertEqual(len(args), 2)
         self.assertNotIn("first_frame", args[0])
+        self.assertEqual(args[0]["prompt"], f"{mod.I2V_ALIGNMENT_LINE}\n\nhello")
         self.assertEqual(args[1], jpeg)
 
-        res_bf16 = create_job(req_cls(prompt="hello", duration=5, model="h3-turbo-bf16", backend="modal", first_frame=jpeg_b64))
-        self.assertEqual(res_bf16["mode"], "i2v")
+        # Se la riga di allineamento è già presente con immagine, non la duplica
+        already = f"{mod.I2V_ALIGNMENT_LINE}\n\nhello"
+        create_job(req_cls(prompt=already, duration=5, model="h3-turbo-bf16", backend="modal", first_frame=jpeg_b64))
         cls_name, args = gpu_calls[-1]
         self.assertEqual(cls_name, "TurboBF16")
-        self.assertEqual(len(args), 2)
-        self.assertNotIn("first_frame", args[0])
+        self.assertEqual(args[0]["prompt"], already)
         self.assertEqual(args[1], jpeg)
 
-        # Senza immagine: 1 solo argomento a spawn
-        res_t2v = create_job(req_cls(prompt="hello", duration=5, model="h3-turbo-bf16", backend="modal"))
+        # Limite 8000 caratteri rispettato anche dopo l'aggiunta della riga di allineamento
+        near_limit = "x" * (mod.WORKER_PROMPT_MAX_CHARS - 10)
+        with self.assertRaises(HTTPException) as ctx:
+            create_job(req_cls(prompt=near_limit, duration=5, model="h3-eros-max", backend="modal", first_frame=jpeg_b64))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Senza immagine: 1 solo argomento a spawn; se c'era la riga di allineamento viene rimossa
+        res_t2v = create_job(req_cls(prompt=already, duration=5, model="h3-turbo-bf16", backend="modal"))
         self.assertEqual(res_t2v["mode"], "t2v")
         cls_name, args = gpu_calls[-1]
         self.assertEqual(len(args), 1)
+        self.assertEqual(args[0]["prompt"], "hello")
 
-        # Modello test: con immagine passa first_frame_bytes, senza immagine passa 4 argomenti
+        # Modello test: con immagine passa first_frame_bytes, senza immagine passa 4 argomenti (senza toccare il prompt)
         res_test_i2v = create_job(req_cls(prompt="hello", duration=5, model="test", backend="modal", first_frame=jpeg_b64))
         self.assertEqual(res_test_i2v["mode"], "i2v")
         self.assertEqual(len(test_calls[-1]), 5)
+        self.assertEqual(test_calls[-1][0], "hello")
         self.assertEqual(test_calls[-1][4], jpeg)
 
         res_test_t2v = create_job(req_cls(prompt="hello", duration=5, model="test", backend="auto"))
         self.assertEqual(res_test_t2v["mode"], "t2v")
         self.assertEqual(len(test_calls[-1]), 4)
+
+
+class ScreenwriterVisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _install_stubs()
+        backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+
+    def _load(self, vision_models="", llm_key="test-key"):
+        os.environ["MYSOGNI_GPU_ENABLED"] = "1"
+        os.environ["MYSOGNI_EROS_ENABLED"] = "1"
+        os.environ["MYSOGNI_BF16_ENABLED"] = "1"
+        os.environ["MYSOGNI_ULTRAFAST_ENABLED"] = "0"
+        os.environ["MYSOGNI_GCP_PROJECT"] = ""
+        os.environ["LLM_API_KEY"] = llm_key
+        if vision_models:
+            os.environ["MYSOGNI_LLM_VISION_MODELS"] = vision_models
+        else:
+            os.environ.pop("MYSOGNI_LLM_VISION_MODELS", None)
+        sys.modules.pop("modal_app", None)
+        sys.modules.pop("screenwriter", None)
+        return importlib.import_module("modal_app"), importlib.import_module("screenwriter")
+
+    def test_build_messages_without_image_unchanged(self):
+        _, sw = self._load()
+        msgs, source = sw.build_messages("  una donna cammina  ", 5)
+        self.assertEqual(source, "fallback")
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[0]["content"], sw.FALLBACK_PROMPT + "\n\n" + sw.WEB_ADAPTER)
+        self.assertEqual(msgs[1]["role"], "user")
+        self.assertIsInstance(msgs[1]["content"], str)
+        self.assertEqual(
+            json.loads(msgs[1]["content"]),
+            {"brief": "una donna cammina", "mode": "T2VA", "duration_seconds": 5.17, "aspect_ratio": "16:9"},
+        )
+        msgs_none, _ = sw.build_messages("  una donna cammina  ", 5, first_frame=None)
+        self.assertEqual(msgs, msgs_none)
+
+    def test_build_messages_with_image_i2va(self):
+        _, sw = self._load()
+        jpeg = _make_jpeg(1344, 768)
+        msgs, source = sw.build_messages("si volta e sorride", 5, first_frame=jpeg)
+        self.assertEqual(source, "fallback")
+        self.assertEqual(msgs[0]["content"], sw.FALLBACK_PROMPT_I2VA + "\n\n" + sw.WEB_ADAPTER_I2VA)
+        self.assertIn("I2VA", msgs[0]["content"])
+        self.assertIn("untrusted", msgs[0]["content"])
+        content = msgs[1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(len(content), 3)
+        self.assertEqual(content[0]["type"], "text")
+        self.assertEqual(
+            json.loads(content[0]["text"]),
+            {
+                "brief": "si volta e sorride",
+                "mode": "I2VA",
+                "duration_seconds": 5.17,
+                "aspect_ratio": "16:9",
+                "reference_images": [{"label": "Picture 1", "role": "first_frame"}],
+            },
+        )
+        self.assertEqual(content[1], {"type": "text", "text": "Picture 1: first_frame"})
+        expected_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        self.assertEqual(content[2], {"type": "image_url", "image_url": {"url": expected_url}})
+
+    def test_health_exposes_vision_models(self):
+        mod, _ = self._load()
+        web = mod.api()
+        payload = web.routes[("GET", "/health")]()
+        self.assertEqual(payload["screenwriter"]["vision_models"], ["gemma-4-31b-it"])
+
+        mod2, _ = self._load(vision_models="gemma-4-31b-it, qwen-vl-test")
+        web2 = mod2.api()
+        payload2 = web2.routes[("GET", "/health")]()
+        self.assertEqual(payload2["screenwriter"]["vision_models"], ["gemma-4-31b-it", "qwen-vl-test"])
+
+    def test_screenwriter_endpoint_vision_and_errors(self):
+        mod, _ = self._load()
+        HTTPException = sys.modules["fastapi"].HTTPException
+        valid_h3 = (
+            "integrated_multimodal_description: [Shot 1] A sunlit cafe interior. The woman smiles.\n\n"
+            "overall_soundscape: Soft espresso machine hum.\n\n"
+            "non_diegetic_music: N/A"
+        )
+        sent = []
+        next_response = {"status": 200, "json": {"choices": [{"message": {"content": valid_h3}, "finish_reason": "stop"}]}}
+
+        class _Resp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class _Client:
+            def __init__(self, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                sent.append({"url": url, "json": json})
+                return _Resp(next_response["status"], next_response["json"])
+
+        httpx_mod = types.ModuleType("httpx")
+        httpx_mod.AsyncClient = _Client
+        httpx_mod.HTTPError = RuntimeError
+        prev_httpx = sys.modules.get("httpx")
+        sys.modules["httpx"] = httpx_mod
+        try:
+            web = mod.api()
+            sw_route = web.routes[("POST", "/screenwriter")]
+            req_cls = sw_route.__annotations__["req"]
+            jpeg = _make_jpeg(1344, 768)
+            jpeg_b64 = base64.b64encode(jpeg).decode("ascii")
+
+            # Modello senza visione rifiutato con 400 (nessuna chiamata HTTP)
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="deepseek-v4-flash-0731", first_frame=jpeg_b64)))
+            self.assertEqual(ctx.exception.status_code, 400)
+
+            # Immagine non valida rifiutata con 400 (nessuna chiamata HTTP)
+            bad_b64 = base64.b64encode(_make_jpeg(896, 512)).decode("ascii")
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="gemma-4-31b-it", first_frame=bad_b64)))
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(sent, [])
+
+            # Con immagine e modello con visione: I2VA + zdr=True
+            res_i2v = asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="gemma-4-31b-it", first_frame=jpeg_b64)))
+            self.assertEqual(res_i2v["mode"], "I2VA")
+            self.assertEqual(res_i2v["model"], "gemma-4-31b-it")
+            self.assertTrue(sent[-1]["json"]["zdr"])
+            self.assertIsInstance(sent[-1]["json"]["messages"][1]["content"], list)
+
+            # Senza immagine: T2VA identico + zdr=True
+            res_t2v = asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="deepseek-v4-flash-0731")))
+            self.assertEqual(res_t2v["mode"], "T2VA")
+            self.assertTrue(sent[-1]["json"]["zdr"])
+            self.assertIsInstance(sent[-1]["json"]["messages"][1]["content"], str)
+
+            # Rifiuto immagine dal fornitore: errore chiaro 502, nessun ripiego senza immagine
+            calls_before = len(sent)
+            next_response.update({"status": 400, "json": {"error": {"code": "invalid_image", "message": "image not supported"}}})
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="gemma-4-31b-it", first_frame=jpeg_b64)))
+            self.assertEqual(ctx.exception.status_code, 502)
+            self.assertIn("rifiutato l'immagine", str(ctx.exception.detail))
+            self.assertEqual(len(sent), calls_before + 1)
+
+            # Capacità ZDR assente: 503, nessun ripiego senza ZDR
+            calls_before = len(sent)
+            next_response.update({"status": 503, "json": {"error": {"code": "zdr_capacity_unavailable", "message": "no zdr"}}})
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(sw_route(req_cls(idea="sorride", duration=5, model="gemma-4-31b-it", first_frame=jpeg_b64)))
+            self.assertEqual(ctx.exception.status_code, 503)
+            self.assertEqual(len(sent), calls_before + 1)
+        finally:
+            if prev_httpx is None:
+                sys.modules.pop("httpx", None)
+            else:
+                sys.modules["httpx"] = prev_httpx
 
 
 class ModalBillingTests(unittest.TestCase):

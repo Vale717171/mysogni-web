@@ -37,7 +37,7 @@
     <section>
       <form id="job-form">
         <div id="screenwriter" hidden>
-          <p id="screenwriter-i2v-note" class="hint" hidden>Descrivi nell'idea ciò che si vede nell'immagine e poi cosa succede</p>
+          <p id="screenwriter-i2v-note" class="hint" hidden>Lo screenwriter vede l'immagine: scrivi solo cosa deve succedere</p>
           <label>Idea in italiano
             <textarea id="idea" rows="3" maxlength="4000" placeholder="Es.: una giovane donna entra in un ristorante e si siede a un tavolo"></textarea>
           </label>
@@ -110,6 +110,7 @@
         <p id="modal-credits" class="hint" hidden></p>
         <p id="google-credits" class="hint" hidden></p>
         <button id="submit" type="submit">Genera</button>
+        <p id="submit-status" class="status" role="status"></p>
       </form>
     </section>
 
@@ -119,6 +120,6 @@
       <ol id="jobs"></ol>
     </section>
   </main>
-  <script src="app.js?v=15"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>
