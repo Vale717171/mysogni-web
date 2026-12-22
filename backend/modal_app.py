@@ -11,6 +11,7 @@ Pubblicazione: `modal deploy backend/modal_app.py` (lo fa GitHub Actions a ogni 
 import base64
 import math
 import os
+import re
 import struct
 import tempfile
 import time
@@ -33,6 +34,10 @@ M3_CHOICES = [0.6, 1.0, 0.0]  # il primo è il predefinito
 FIRST_FRAME_SIZE = (1344, 768)
 FIRST_FRAME_MAX_BYTES = 3 * 1024 * 1024
 FIRST_FRAME_MAX_B64 = 4_200_000
+I2V_ALIGNMENT_LINE = (
+    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+)
+WORKER_PROMPT_MAX_CHARS = 8000
 _SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
@@ -57,6 +62,11 @@ LLM_MODEL = os.environ.get("MYSOGNI_LLM_MODEL") or "deepseek-v4-flash-0731"
 LLM_MODELS = [LLM_MODEL] + [
     name.strip() for name in (os.environ.get("MYSOGNI_LLM_MODELS") or "gemma-4-31b-it").split(",")
     if name.strip() and name.strip() != LLM_MODEL
+]
+# Modelli con visione per lo screenwriter I2VA (id di Cheaper Inference, separati da virgole).
+LLM_VISION_MODELS = [
+    name.strip() for name in (os.environ.get("MYSOGNI_LLM_VISION_MODELS") or "gemma-4-31b-it").split(",")
+    if name.strip()
 ]
 
 app = modal.App(APP_NAME)
@@ -89,6 +99,7 @@ web_image = (
             "MYSOGNI_LLM_BASE_URL": LLM_BASE_URL,
             "MYSOGNI_LLM_MODEL": LLM_MODEL,
             "MYSOGNI_LLM_MODELS": ",".join(LLM_MODELS),
+            "MYSOGNI_LLM_VISION_MODELS": ",".join(LLM_VISION_MODELS),
             "MYSOGNI_MODAL_CREDIT_USD": MODAL_CREDIT,
         }
     )
@@ -238,6 +249,28 @@ def decode_first_frame(encoded: str) -> bytes:
     return raw
 
 
+def apply_i2v_alignment(prompt: str, is_i2v: bool) -> str:
+    """Aggiunge o rimuove la riga di allineamento I2V in un solo punto (modelli GPU)."""
+    text = prompt.strip()
+    if is_i2v:
+        if I2V_ALIGNMENT_LINE not in text:
+            text = f"{I2V_ALIGNMENT_LINE}\n\n{text}"
+        if len(text) > WORKER_PROMPT_MAX_CHARS:
+            raise ValueError(
+                f"Prompt troppo lungo con la riga di allineamento I2V ({len(text)} caratteri, massimo {WORKER_PROMPT_MAX_CHARS})"
+            )
+        return text
+    if I2V_ALIGNMENT_LINE in text:
+        text = re.sub(
+            rf"(?:^|\n)[ \t]*{re.escape(I2V_ALIGNMENT_LINE)}[ \t]*(?:\n+|$)",
+            "\n",
+            text,
+        ).strip()
+        if not text:
+            raise ValueError("Il prompt non può contenere solo la riga di allineamento I2V")
+    return text
+
+
 @app.function(image=fake_worker_image, volumes={OUTPUT_DIR: outputs}, timeout=600)
 def generate(prompt: str, duration: int, model: str, seed: int | None, first_frame: bytes | None = None) -> dict:
     """Video di prova: nessuna GPU. Con first_frame usa l'immagine come contenuto del video."""
@@ -364,7 +397,8 @@ def api():
     class ScreenwriterRequest(BaseModel):
         idea: str = Field(min_length=1, max_length=4000)
         duration: int = 5
-        model: str | None = None  # uno di LLM_MODELS; assente = predefinito
+        model: str | None = None  # uno di LLM_MODELS (o LLM_VISION_MODELS con immagine); assente = predefinito
+        first_frame: str | None = None
 
     llm_key = os.environ.get("LLM_API_KEY", "").strip()
     if llm_key == "unset":  # segnaposto scritto dal workflow quando manca il secret GitHub
@@ -379,8 +413,13 @@ def api():
             "bf16_enabled": BF16_ENABLED,
             "eros_enabled": EROS_ENABLED,
             "models": available_models(),
-            "screenwriter": {"enabled": bool(llm_key), "model": LLM_MODEL, "models": LLM_MODELS,
-                             "prompt": _prompt_source()},
+            "screenwriter": {
+                "enabled": bool(llm_key),
+                "model": LLM_MODEL,
+                "models": LLM_MODELS,
+                "vision_models": LLM_VISION_MODELS,
+                "prompt": _prompt_source(),
+            },
             "google": {
                 "enabled": google_backend.enabled(),
                 "region": google_backend.REGION,
@@ -411,19 +450,32 @@ def api():
         import httpx
         from screenwriter import build_messages, clean_output
 
-        try:
-            await private_config.reload.aio()
-        except Exception:
-            pass
-        messages, prompt_source = build_messages(req.idea, req.duration)
-
         if req.duration not in ALLOWED_DURATIONS:
             raise HTTPException(400, f"Durata non ammessa: {req.duration}")
         if not llm_key:
             raise HTTPException(503, "Screenwriter non configurato: manca la chiave di Cheaper Inference")
-        model = req.model or LLM_MODEL
-        if model not in LLM_MODELS:
-            raise HTTPException(400, f"Modello dello screenwriter non ammesso: {model}")
+
+        first_frame_bytes = None
+        if req.first_frame is not None:
+            try:
+                first_frame_bytes = decode_first_frame(req.first_frame)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            if not LLM_VISION_MODELS:
+                raise HTTPException(503, "Nessun modello con visione configurato per lo screenwriter")
+            model = req.model or LLM_VISION_MODELS[0]
+            if model not in LLM_VISION_MODELS:
+                raise HTTPException(400, f"Il modello {model} non supporta la visione dell'immagine")
+        else:
+            model = req.model or LLM_MODEL
+            if model not in LLM_MODELS:
+                raise HTTPException(400, f"Modello dello screenwriter non ammesso: {model}")
+
+        try:
+            await private_config.reload.aio()
+        except Exception:
+            pass
+        messages, prompt_source = build_messages(req.idea, req.duration, first_frame=first_frame_bytes)
         body = {
             "model": model,
             "messages": messages,
@@ -452,6 +504,14 @@ def api():
                 raise HTTPException(
                     503, f"Nessun fornitore con zero data retention disponibile ora per {model}: riprova più tardi"
                 )
+            if first_frame_bytes is not None and (
+                r.status_code in (400, 415, 422)
+                or any(tok in (code + " " + message).lower() for tok in ("image", "vision", "multimodal"))
+            ):
+                raise HTTPException(
+                    502,
+                    f"Il fornitore ha rifiutato l'immagine per {model} ({r.status_code} {code}): {message[:200]}".strip(),
+                )
             raise HTTPException(502, f"Cheaper Inference ha risposto {r.status_code} {code}: {message[:200]}".strip())
         raw, finish = "", None
         try:
@@ -466,7 +526,13 @@ def api():
                 {"message": f"Risposta del modello non utilizzabile: {exc}", "finish_reason": finish,
                  "raw": raw[:12000] if isinstance(raw, str) else None},
             )
-        return {"prompt": prompt, "model": model, "duration": req.duration, "prompt_source": prompt_source}
+        return {
+            "prompt": prompt,
+            "model": model,
+            "duration": req.duration,
+            "prompt_source": prompt_source,
+            "mode": "I2VA" if first_frame_bytes is not None else "T2VA",
+        }
 
     @web.post("/jobs")
     def create_job(req: JobRequest):
@@ -501,7 +567,11 @@ def api():
             return {"job_id": call.object_id, "backend": "modal", "model": "test", "mode": mode}
 
         spec = GPU_MODELS[req.model]
-        config = {"prompt": req.prompt, "duration": req.duration}
+        try:
+            gpu_prompt = apply_i2v_alignment(req.prompt, is_i2v=first_frame_bytes is not None)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        config = {"prompt": gpu_prompt, "duration": req.duration}
         profile = None
         if entry.get("profiles"):
             profiles = {p["id"]: p for p in entry["profiles"]}

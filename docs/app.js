@@ -281,12 +281,9 @@ async function loadModels() {
       gcp.enabled && gcp.auto ? "Automatico (prima Google, poi Modal)" : "Automatico (Modal)";
     const writer = data.screenwriter || {};
     $("screenwriter").hidden = !writer.enabled;
-    const writerModels = writer.models && writer.models.length ? writer.models : writer.model ? [writer.model] : [];
-    const writerSelect = $("writer-model");
-    const savedWriter = localStorage.getItem(WRITER_KEY);
-    writerSelect.replaceChildren(...writerModels.map((name) => new Option(WRITER_LABELS[name] || name, name)));
-    if (writerModels.includes(savedWriter)) writerSelect.value = savedWriter;
-    $("writer-model-field").hidden = writerModels.length < 2;
+    writerAllModels = writer.models && writer.models.length ? writer.models : writer.model ? [writer.model] : [];
+    writerVisionModels = Array.isArray(writer.vision_models) ? writer.vision_models : [];
+    updateWriterModelOptions();
     $("write-prompt").title = "Zero data retention: solo fornitori che non conservano richieste e risposte";
   } catch {
     // La pagina resta utilizzabile con il solo video di prova.
@@ -310,6 +307,7 @@ const FIRST_FRAME_MAX_BYTES = 3 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 let firstFrameState = null; // { img, width, height, axis: "x"|"y"|null, maxOffset: number, pos: 0..1 }
+let firstFrameVersion = 0;
 
 function currentModelSpec() {
   return models.find((m) => m.id === $("model").value) || null;
@@ -325,6 +323,17 @@ function updateI2VField() {
   const visible = i2vAllowedNow();
   $("i2v-field").hidden = !visible;
   $("screenwriter-i2v-note").hidden = !(visible && firstFrameState);
+  if (firstFrameState && !visible) {
+    setStatus(
+      $("submit-status"),
+      "Hai un'immagine caricata, ma il backend o il modello selezionato non supportano immagine -> video. Passa a Backend Modal con un modello abilitato oppure rimuovi l'immagine.",
+      true
+    );
+  } else {
+    setStatus($("submit-status"), "");
+  }
+  updateWriterModelOptions();
+  checkPromptStale();
 }
 
 function cropRect(state) {
@@ -366,7 +375,9 @@ function renderFirstFramePreview() {
 }
 
 function clearFirstFrame() {
+  const had = Boolean(firstFrameState);
   firstFrameState = null;
+  if (had) firstFrameVersion += 1;
   $("first-frame-input").value = "";
   setStatus($("first-frame-status"), "");
   renderFirstFramePreview();
@@ -434,6 +445,7 @@ $("first-frame-input").addEventListener("change", async () => {
       maxOffset = Math.max(0, Math.round(height - width / FIRST_FRAME_RATIO));
     }
     firstFrameState = { img, width, height, axis, maxOffset, pos: 0.5 };
+    firstFrameVersion += 1;
     setStatus(status, `Pronta: ritaglio 7:4 esportato in JPEG ${FIRST_FRAME_W}×${FIRST_FRAME_H}.`);
     renderFirstFramePreview();
   } catch (error) {
@@ -445,7 +457,9 @@ $("first-frame-input").addEventListener("change", async () => {
 $("crop-offset").addEventListener("input", () => {
   if (!firstFrameState) return;
   firstFrameState.pos = Math.min(1, Math.max(0, Number($("crop-offset").value) / 100));
+  firstFrameVersion += 1;
   drawCropped($("first-frame-preview"), firstFrameState);
+  checkPromptStale();
 });
 
 $("remove-first-frame").addEventListener("click", clearFirstFrame);
@@ -466,9 +480,14 @@ $("remove-first-frame").addEventListener("click", clearFirstFrame);
     const delta = firstFrameState.axis === "x"
       ? (drag.x - event.clientX) / rect.width
       : (drag.y - event.clientY) / rect.height;
-    firstFrameState.pos = Math.min(1, Math.max(0, drag.pos + delta));
-    $("crop-offset").value = String(Math.round(firstFrameState.pos * 100));
-    drawCropped(preview, firstFrameState);
+    const nextPos = Math.min(1, Math.max(0, drag.pos + delta));
+    if (nextPos !== firstFrameState.pos) {
+      firstFrameState.pos = nextPos;
+      firstFrameVersion += 1;
+      $("crop-offset").value = String(Math.round(firstFrameState.pos * 100));
+      drawCropped(preview, firstFrameState);
+      checkPromptStale();
+    }
   });
   const endDrag = (event) => {
     if (!drag || event.pointerId !== drag.id) return;
@@ -482,27 +501,71 @@ $("remove-first-frame").addEventListener("click", clearFirstFrame);
 // --- Screenwriter ---
 
 let writtenFor = null; // durata per cui è stato scritto il prompt attuale
+let writtenImageVersion = null; // versione immagine/ritaglio usata per il prompt attuale (null = solo testo)
+let writerAllModels = [];
+let writerVisionModels = [];
 const WRITER_KEY = "mysogni-web-writer-model";
+const WRITER_VISION_KEY = "mysogni-web-writer-vision-model";
 const WRITER_LABELS = {
   "deepseek-v4-flash-0731": "DeepSeek V4 Flash",
   "gemma-4-31b-it": "Gemma 4 31B",
 };
 
-function checkPromptDuration() {
+function updateWriterModelOptions() {
+  const usingImage = !$("i2v-field").hidden && Boolean(firstFrameState);
+  const list = usingImage ? writerVisionModels : writerAllModels;
+  const writerSelect = $("writer-model");
+  const key = usingImage ? WRITER_VISION_KEY : WRITER_KEY;
+  let saved = null;
+  try {
+    saved = localStorage.getItem(key);
+  } catch {
+    saved = null;
+  }
+  writerSelect.replaceChildren(...list.map((name) => new Option(WRITER_LABELS[name] || name, name)));
+  if (list.includes(saved)) writerSelect.value = saved;
+  else if (list.length) writerSelect.value = list[0];
+  $("writer-model-field").hidden = usingImage ? list.length === 0 : list.length < 2;
+}
+
+function checkPromptStale() {
+  if (writtenFor === null) return;
   const duration = Number($("duration").value);
-  if (writtenFor !== null && writtenFor !== duration) {
+  const currentImageVersion = !$("i2v-field").hidden && firstFrameState ? firstFrameVersion : null;
+  const durationChanged = writtenFor !== duration;
+  const imageChanged = writtenImageVersion !== currentImageVersion;
+  if (durationChanged && imageChanged) {
+    setStatus(
+      $("screenwriter-status"),
+      `L'immagine (o il ritaglio) e la durata sono cambiati: premi di nuovo "Scrivi il prompt H3" per riscrivere il prompt.`,
+      true
+    );
+  } else if (imageChanged) {
+    setStatus(
+      $("screenwriter-status"),
+      `L'immagine o il ritaglio sono cambiati: premi di nuovo "Scrivi il prompt H3" per riscrivere il prompt.`,
+      true
+    );
+  } else if (durationChanged) {
     setStatus(
       $("screenwriter-status"),
       `Il prompt è scritto per ${writtenFor} s: premi di nuovo "Scrivi il prompt H3" per adattarlo a ${duration} s.`,
       true
     );
-  } else if (writtenFor !== null) {
+  } else {
     setStatus($("screenwriter-status"), `Prompt scritto per ${writtenFor} s. Puoi correggerlo a mano prima di generare.`);
   }
 }
 
-$("duration").addEventListener("change", checkPromptDuration);
-$("writer-model").addEventListener("change", () => localStorage.setItem(WRITER_KEY, $("writer-model").value));
+$("duration").addEventListener("change", checkPromptStale);
+$("writer-model").addEventListener("change", () => {
+  const usingImage = !$("i2v-field").hidden && Boolean(firstFrameState);
+  try {
+    localStorage.setItem(usingImage ? WRITER_VISION_KEY : WRITER_KEY, $("writer-model").value);
+  } catch {
+    // memoria del browser non disponibile
+  }
+});
 
 $("write-prompt").addEventListener("click", async () => {
   const status = $("screenwriter-status");
@@ -512,6 +575,21 @@ $("write-prompt").addEventListener("click", async () => {
     return;
   }
   const duration = Number($("duration").value);
+  const usingImage = !$("i2v-field").hidden && Boolean(firstFrameState);
+  const imageVersionAtSend = usingImage ? firstFrameVersion : null;
+  const body = { idea, duration, model: $("writer-model").value || undefined };
+  if (usingImage) {
+    if (!writerVisionModels.length) {
+      setStatus(status, "Nessun modello con visione configurato per lo screenwriter.", true);
+      return;
+    }
+    try {
+      body.first_frame = exportFirstFrameBase64(firstFrameState);
+    } catch (error) {
+      setStatus(status, error.message, true);
+      return;
+    }
+  }
   const button = $("write-prompt");
   button.disabled = true;
   setStatus(status, `Lo screenwriter sta scrivendo per ${duration} s…`);
@@ -519,12 +597,13 @@ $("write-prompt").addEventListener("click", async () => {
     const response = await api("/screenwriter", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idea, duration, model: $("writer-model").value || undefined }),
+      body: JSON.stringify(body),
     });
     const data = await response.json();
     $("prompt").value = data.prompt;
     writtenFor = data.duration;
-    checkPromptDuration();
+    writtenImageVersion = imageVersionAtSend;
+    checkPromptStale();
     const label = WRITER_LABELS[data.model] || data.model;
     if (label) setStatus(status, `${status.textContent} Scritto da ${label}.`);
   } catch (error) {
@@ -533,6 +612,7 @@ $("write-prompt").addEventListener("click", async () => {
       // Mostra cosa ha restituito il modello: si può correggere a mano invece di perderlo.
       $("prompt").value = error.detail.raw;
       writtenFor = null;
+      writtenImageVersion = null;
       message += ` (fine: ${error.detail.finish_reason || "?"}). La risposta grezza è nel campo Prompt: controllala prima di generare.`;
     }
     setStatus(status, message, true);
@@ -738,6 +818,16 @@ $("job-form").addEventListener("submit", async (event) => {
   if (!$("steps-field").hidden) job.steps = Number($("steps").value);
   if (!$("sampler-field").hidden) job.sampler = $("sampler").value;
   if (!job.prompt) return;
+
+  if (firstFrameState && $("i2v-field").hidden) {
+    setStatus(
+      $("submit-status"),
+      "Invio bloccato: hai un'immagine caricata, ma il backend o il modello selezionato non supportano immagine -> video. Passa a Backend Modal con un modello abilitato oppure rimuovi l'immagine.",
+      true
+    );
+    return;
+  }
+  setStatus($("submit-status"), "");
 
   const payload = { ...job };
   if (!$("i2v-field").hidden && firstFrameState) {
