@@ -1,11 +1,20 @@
 """Test unitari per il router mysogni-web (eseguibili offline senza dipendenze esterne)."""
 
+import base64
 import importlib
 import os
+import struct
 import sys
 import types
 import unittest
 from pathlib import Path
+
+
+def _make_jpeg(width: int = 1344, height: int = 768, sof_marker: int = 0xC0, extra_bytes: int = 0) -> bytes:
+    sof_payload = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+    sof = bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_payload) + 2) + sof_payload
+    sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00" + (b"\x00" * extra_bytes)
+    return b"\xff\xd8" + sof + sos + b"\xff\xd9"
 
 
 def _install_stubs():
@@ -188,6 +197,135 @@ class RouterErosTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as ctx:
                     create_job(req_cls(prompt="hello", duration=5, model="h3-eros-max", **extra))
                 self.assertEqual(ctx.exception.status_code, 400)
+
+
+class RouterI2VTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _install_stubs()
+        backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+
+    def _load(self, gpu="1", bf16="1", eros="1", ultrafast="1"):
+        os.environ["MYSOGNI_GPU_ENABLED"] = gpu
+        os.environ["MYSOGNI_BF16_ENABLED"] = bf16
+        os.environ["MYSOGNI_EROS_ENABLED"] = eros
+        os.environ["MYSOGNI_ULTRAFAST_ENABLED"] = ultrafast
+        os.environ["MYSOGNI_GCP_PROJECT"] = ""
+        sys.modules.pop("modal_app", None)
+        return importlib.import_module("modal_app")
+
+    def test_health_exposes_i2v_flags_only_for_allowed_models(self):
+        mod = self._load()
+        web = mod.api()
+        payload = web.routes[("GET", "/health")]()
+        by_id = {m["id"]: m for m in payload["models"]}
+        self.assertTrue(by_id["h3-eros-max"]["i2v"])
+        self.assertTrue(by_id["h3-turbo-bf16"]["i2v"])
+        self.assertTrue(by_id["test"]["i2v"])
+        self.assertFalse(by_id["h3-prism"]["i2v"])
+        self.assertFalse(by_id["h3-ultrafast-int8"]["i2v"])
+        self.assertFalse(by_id["h3-quality-bf16"]["i2v"])
+
+    def test_i2v_validation_and_spawn_arguments(self):
+        mod = self._load()
+        gpu_calls = []
+        test_calls = []
+
+        class _Call:
+            object_id = "call-i2v"
+
+        class _Worker:
+            def __init__(self, cls_name):
+                self.cls_name = cls_name
+
+            def __call__(self):
+                return self
+
+            @property
+            def generate(self):
+                return self
+
+            def spawn(self, *args):
+                gpu_calls.append((self.cls_name, args))
+                return _Call()
+
+        mod.modal.Cls.from_name = classmethod(lambda cls, app, name: _Worker(name))
+        mod.generate.spawn = lambda *args: (test_calls.append(args) or _Call())
+
+        web = mod.api()
+        create_job = web.routes[("POST", "/jobs")]
+        req_cls = create_job.__annotations__["req"]
+        HTTPException = sys.modules["fastapi"].HTTPException
+
+        jpeg = _make_jpeg(1344, 768)
+        jpeg_b64 = base64.b64encode(jpeg).decode("ascii")
+
+        # Rifiuta backend diverso da modal (incluso auto e google) e modelli non abilitati
+        for bad in (
+            dict(model="h3-eros-max", backend="auto", first_frame=jpeg_b64),
+            dict(model="h3-turbo-bf16", backend="auto", first_frame=jpeg_b64),
+            dict(model="h3-turbo-bf16", backend="google", first_frame=jpeg_b64),
+            dict(model="test", backend="auto", first_frame=jpeg_b64),
+            dict(model="h3-prism", backend="modal", first_frame=jpeg_b64),
+            dict(model="h3-ultrafast-int8", backend="modal", first_frame=jpeg_b64),
+            dict(model="h3-quality-bf16", backend="modal", first_frame=jpeg_b64),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HTTPException) as ctx:
+                    create_job(req_cls(prompt="hello", duration=5, **bad))
+                self.assertEqual(ctx.exception.status_code, 400)
+
+        # Rifiuta base64 / JPEG non validi prima dello spawn
+        bad_images = [
+            "",
+            "!!!not-base64!!!",
+            base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii"),
+            base64.b64encode(_make_jpeg(1344, 768)[:-2]).decode("ascii"),
+            base64.b64encode(_make_jpeg(896, 512)).decode("ascii"),
+            base64.b64encode(_make_jpeg(1344, 768, extra_bytes=mod.FIRST_FRAME_MAX_BYTES)).decode("ascii"),
+        ]
+        for bad_img in bad_images:
+            with self.subTest(bad_img_len=len(bad_img)):
+                with self.assertRaises(HTTPException) as ctx:
+                    create_job(req_cls(prompt="hello", duration=5, model="h3-eros-max", backend="modal", first_frame=bad_img))
+                self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(gpu_calls, [])
+        self.assertEqual(test_calls, [])
+
+        # ErosMax e TurboBF16 con immagine: 2 argomenti a spawn, niente first_frame in config
+        res_eros = create_job(req_cls(prompt="hello", duration=5, model="h3-eros-max", backend="modal", first_frame=jpeg_b64))
+        self.assertEqual(res_eros["mode"], "i2v")
+        cls_name, args = gpu_calls[-1]
+        self.assertEqual(cls_name, "ErosMax")
+        self.assertEqual(len(args), 2)
+        self.assertNotIn("first_frame", args[0])
+        self.assertEqual(args[1], jpeg)
+
+        res_bf16 = create_job(req_cls(prompt="hello", duration=5, model="h3-turbo-bf16", backend="modal", first_frame=jpeg_b64))
+        self.assertEqual(res_bf16["mode"], "i2v")
+        cls_name, args = gpu_calls[-1]
+        self.assertEqual(cls_name, "TurboBF16")
+        self.assertEqual(len(args), 2)
+        self.assertNotIn("first_frame", args[0])
+        self.assertEqual(args[1], jpeg)
+
+        # Senza immagine: 1 solo argomento a spawn
+        res_t2v = create_job(req_cls(prompt="hello", duration=5, model="h3-turbo-bf16", backend="modal"))
+        self.assertEqual(res_t2v["mode"], "t2v")
+        cls_name, args = gpu_calls[-1]
+        self.assertEqual(len(args), 1)
+
+        # Modello test: con immagine passa first_frame_bytes, senza immagine passa 4 argomenti
+        res_test_i2v = create_job(req_cls(prompt="hello", duration=5, model="test", backend="modal", first_frame=jpeg_b64))
+        self.assertEqual(res_test_i2v["mode"], "i2v")
+        self.assertEqual(len(test_calls[-1]), 5)
+        self.assertEqual(test_calls[-1][4], jpeg)
+
+        res_test_t2v = create_job(req_cls(prompt="hello", duration=5, model="test", backend="auto"))
+        self.assertEqual(res_test_t2v["mode"], "t2v")
+        self.assertEqual(len(test_calls[-1]), 4)
 
 
 class ModalBillingTests(unittest.TestCase):

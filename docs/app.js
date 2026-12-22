@@ -185,6 +185,7 @@ function updateBackendChoice() {
   googleOption.hidden = !ok;
   googleOption.disabled = !ok;
   if (!ok && $("backend").value === "google") $("backend").value = "auto";
+  updateI2VField();
 }
 
 function fillSelect(id, values, label) {
@@ -293,11 +294,190 @@ async function loadModels() {
 }
 
 $("profile").addEventListener("change", updateOptionFields);
+$("backend").addEventListener("change", updateI2VField);
 
 $("model").addEventListener("change", () => {
   $("model").dataset.touched = "1";
   updateModelFields();
 });
+
+// --- Immagine AI di partenza (I2V solo su Modal) ---
+
+const FIRST_FRAME_W = 1344;
+const FIRST_FRAME_H = 768;
+const FIRST_FRAME_RATIO = FIRST_FRAME_W / FIRST_FRAME_H;
+const FIRST_FRAME_MAX_BYTES = 3 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+let firstFrameState = null; // { img, width, height, axis: "x"|"y"|null, maxOffset: number, pos: 0..1 }
+
+function currentModelSpec() {
+  return models.find((m) => m.id === $("model").value) || null;
+}
+
+function i2vAllowedNow() {
+  const model = currentModelSpec();
+  const supports = model ? Boolean(model.i2v) : $("model").value === "test";
+  return $("backend").value === "modal" && supports;
+}
+
+function updateI2VField() {
+  const visible = i2vAllowedNow();
+  $("i2v-field").hidden = !visible;
+  $("screenwriter-i2v-note").hidden = !(visible && firstFrameState);
+}
+
+function cropRect(state) {
+  const { width, height, axis, maxOffset, pos } = state;
+  if (axis === "x") {
+    const cropW = height * FIRST_FRAME_RATIO;
+    return { sx: Math.round(pos * maxOffset), sy: 0, sw: cropW, sh: height };
+  }
+  if (axis === "y") {
+    const cropH = width / FIRST_FRAME_RATIO;
+    return { sx: 0, sy: Math.round(pos * maxOffset), sw: width, sh: cropH };
+  }
+  return { sx: 0, sy: 0, sw: width, sh: height };
+}
+
+function drawCropped(canvas, state) {
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const { sx, sy, sw, sh } = cropRect(state);
+  ctx.drawImage(state.img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+}
+
+function renderFirstFramePreview() {
+  const editor = $("first-frame-editor");
+  if (!firstFrameState) {
+    editor.hidden = true;
+    updateI2VField();
+    return;
+  }
+  editor.hidden = false;
+  const preview = $("first-frame-preview");
+  drawCropped(preview, firstFrameState);
+  const movable = firstFrameState.maxOffset > 0;
+  preview.classList.toggle("movable", movable);
+  $("crop-offset-field").hidden = !movable;
+  $("crop-offset").value = String(Math.round(firstFrameState.pos * 100));
+  updateI2VField();
+}
+
+function clearFirstFrame() {
+  firstFrameState = null;
+  $("first-frame-input").value = "";
+  setStatus($("first-frame-status"), "");
+  renderFirstFramePreview();
+}
+
+function loadImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Immagine non leggibile."));
+    };
+    img.src = url;
+  });
+}
+
+function exportFirstFrameBase64(state) {
+  const canvas = document.createElement("canvas");
+  canvas.width = FIRST_FRAME_W;
+  canvas.height = FIRST_FRAME_H;
+  drawCropped(canvas, state);
+  const prefix = "data:image/jpeg;base64,";
+  for (const quality of [0.95, 0.92, 0.88]) {
+    const dataUrl = canvas.toDataURL("image/jpeg", quality);
+    if (!dataUrl.startsWith(prefix)) throw new Error("Conversione JPEG non riuscita nel browser.");
+    const b64 = dataUrl.slice(prefix.length);
+    const approxBytes = Math.floor((b64.length * 3) / 4);
+    if (approxBytes <= FIRST_FRAME_MAX_BYTES) return b64;
+  }
+  throw new Error("L'immagine convertita supera i 3 MB.");
+}
+
+$("first-frame-input").addEventListener("change", async () => {
+  const status = $("first-frame-status");
+  const file = $("first-frame-input").files && $("first-frame-input").files[0];
+  if (!file) {
+    clearFirstFrame();
+    return;
+  }
+  const typeOk = !file.type || ALLOWED_IMAGE_TYPES.has(file.type.toLowerCase());
+  const extOk = /\.(png|jpe?g|webp)$/i.test(file.name || "");
+  if (!typeOk && !extOk) {
+    clearFirstFrame();
+    setStatus(status, "Formato non ammesso: scegli un file PNG, WebP o JPEG.", true);
+    return;
+  }
+  try {
+    const img = await loadImageFile(file);
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    if (!width || !height) throw new Error("Dimensioni immagine non valide.");
+    const ratio = width / height;
+    let axis = null;
+    let maxOffset = 0;
+    if (ratio > FIRST_FRAME_RATIO + 0.001) {
+      axis = "x";
+      maxOffset = Math.max(0, Math.round(width - height * FIRST_FRAME_RATIO));
+    } else if (ratio < FIRST_FRAME_RATIO - 0.001) {
+      axis = "y";
+      maxOffset = Math.max(0, Math.round(height - width / FIRST_FRAME_RATIO));
+    }
+    firstFrameState = { img, width, height, axis, maxOffset, pos: 0.5 };
+    setStatus(status, `Pronta: ritaglio 7:4 esportato in JPEG ${FIRST_FRAME_W}×${FIRST_FRAME_H}.`);
+    renderFirstFramePreview();
+  } catch (error) {
+    clearFirstFrame();
+    setStatus(status, error.message, true);
+  }
+});
+
+$("crop-offset").addEventListener("input", () => {
+  if (!firstFrameState) return;
+  firstFrameState.pos = Math.min(1, Math.max(0, Number($("crop-offset").value) / 100));
+  drawCropped($("first-frame-preview"), firstFrameState);
+});
+
+$("remove-first-frame").addEventListener("click", clearFirstFrame);
+
+{
+  const preview = $("first-frame-preview");
+  let drag = null;
+  preview.addEventListener("pointerdown", (event) => {
+    if (!firstFrameState || firstFrameState.maxOffset <= 0) return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, pos: firstFrameState.pos };
+    preview.classList.add("dragging");
+    try { preview.setPointerCapture(event.pointerId); } catch { /* Safari fallback */ }
+  });
+  preview.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.id || !firstFrameState) return;
+    const rect = preview.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const delta = firstFrameState.axis === "x"
+      ? (drag.x - event.clientX) / rect.width
+      : (drag.y - event.clientY) / rect.height;
+    firstFrameState.pos = Math.min(1, Math.max(0, drag.pos + delta));
+    $("crop-offset").value = String(Math.round(firstFrameState.pos * 100));
+    drawCropped(preview, firstFrameState);
+  });
+  const endDrag = (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    drag = null;
+    preview.classList.remove("dragging");
+  };
+  preview.addEventListener("pointerup", endDrag);
+  preview.addEventListener("pointercancel", endDrag);
+}
 
 // --- Screenwriter ---
 
@@ -407,7 +587,8 @@ function addJobCard(job) {
 
 function renderMeta(card, job, text) {
   const where = job.where ? ` · ${job.where === "google" ? "Google" : "Modal"}` : "";
-  card.meta.textContent = `${job.duration} s · ${job.model}${where} · ${text}`;
+  const mode = job.mode === "i2v" ? " · I2V" : "";
+  card.meta.textContent = `${job.duration} s · ${job.model}${where}${mode} · ${text}`;
 }
 
 function showError(card, text) {
@@ -558,6 +739,17 @@ $("job-form").addEventListener("submit", async (event) => {
   if (!$("sampler-field").hidden) job.sampler = $("sampler").value;
   if (!job.prompt) return;
 
+  const payload = { ...job };
+  if (!$("i2v-field").hidden && firstFrameState) {
+    try {
+      payload.first_frame = exportFirstFrameBase64(firstFrameState);
+      job.mode = "i2v";
+    } catch (error) {
+      setStatus($("first-frame-status"), error.message, true);
+      return;
+    }
+  }
+
   const submit = $("submit");
   submit.disabled = true;
   const card = addJobCard(job);
@@ -566,10 +758,11 @@ $("job-form").addEventListener("submit", async (event) => {
     const response = await api("/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(job),
+      body: JSON.stringify(payload),
     });
     const data = await response.json();
     job.where = data.backend;
+    if (data.mode) job.mode = data.mode;
     const record = { id: data.job_id, job: { ...job, prompt: job.prompt.slice(0, 2000) }, started: Date.now(), status: "running" };
     saveJob(record);
     renderMeta(card, job, "in coda");

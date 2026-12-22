@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>MySogni Web</title>
-  <link rel="stylesheet" href="style.css?v=13">
+  <link rel="stylesheet" href="style.css?v=14">
 </head>
 <body>
   <main>
@@ -37,6 +37,7 @@
     <section>
       <form id="job-form">
         <div id="screenwriter" hidden>
+          <p id="screenwriter-i2v-note" class="hint" hidden>Descrivi nell'idea ciò che si vede nell'immagine e poi cosa succede</p>
           <label>Idea in italiano
             <textarea id="idea" rows="3" maxlength="4000" placeholder="Es.: una giovane donna entra in un ristorante e si siede a un tavolo"></textarea>
           </label>
@@ -87,6 +88,24 @@
             </select>
           </label>
         </div>
+        <div id="i2v-field" class="i2v-box" hidden>
+          <label>Immagine AI di partenza
+            <input id="first-frame-input" type="file" accept="image/png,image/jpeg,image/webp">
+          </label>
+          <p class="hint">Solo immagini generate con AI, nessuna foto di persone reali</p>
+          <p id="first-frame-status" class="status" role="status"></p>
+          <div id="first-frame-editor" hidden>
+            <div class="crop-frame">
+              <canvas id="first-frame-preview" width="672" height="384"></canvas>
+            </div>
+            <label id="crop-offset-field" hidden>Posizione del ritaglio (trascina l'immagine o usa il cursore)
+              <input id="crop-offset" type="range" min="0" max="100" step="1" value="50">
+            </label>
+            <div class="row">
+              <button id="remove-first-frame" type="button" class="secondary">Rimuovi immagine</button>
+            </div>
+          </div>
+        </div>
         <p id="model-note" class="hint"></p>
         <p id="modal-credits" class="hint" hidden></p>
         <p id="google-credits" class="hint" hidden></p>
@@ -100,6 +119,6 @@
       <ol id="jobs"></ol>
     </section>
   </main>
-  <script src="app.js?v=14"></script>
+  <script src="app.js?v=15"></script>
 </body>
 </html>

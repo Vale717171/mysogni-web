@@ -129,4 +129,43 @@ button.link {
 
 .job a { color: var(--accent); font-size: 14px; }
 
+.i2v-box {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 4px 0 14px;
+  background: #fff;
+}
+
+.i2v-box label { margin-bottom: 6px; }
+.i2v-box .hint { margin: 4px 0 8px; }
+
+.crop-frame {
+  width: 100%;
+  aspect-ratio: 7 / 4;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+  margin: 8px 0 10px;
+}
+
+#first-frame-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#first-frame-preview.movable { cursor: grab; }
+#first-frame-preview.movable.dragging { cursor: grabbing; }
+
+#crop-offset {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
 [hidden] { display: none !important; }
