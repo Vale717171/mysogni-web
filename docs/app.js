@@ -622,7 +622,7 @@ $("write-prompt").addEventListener("click", async () => {
 });
 
 // --- Lavori ---
-// I lavori restano in memoria nel browser (ultimi 20, al massimo 7 giorni, come i video su Modal):
+// I lavori restano in memoria nel browser (ultimi 20, al massimo 7 giorni):
 // dopo un ricaricamento la pagina riprende a seguirli invece di perderli.
 
 const JOBS_KEY = "mysogni-web-jobs";
@@ -689,7 +689,24 @@ async function showVideo(card, jobId) {
   link.href = url;
   link.download = `mysogni-${jobId}.mp4`;
   link.textContent = "Scarica il video";
-  card.body.replaceChildren(video, link);
+  const note = document.createElement("p");
+  // Il video è già tutto in memoria nella scheda: si può cancellare da Modal senza interrompere il salvataggio.
+  // I video Google (g-…) non stanno nel Volume di Modal.
+  if (!jobId.startsWith("g-")) {
+    let deleted = false;
+    link.addEventListener("click", async () => {
+      if (deleted) return;
+      deleted = true;
+      try {
+        await api(`/jobs/${encodeURIComponent(jobId)}/video`, { method: "DELETE" });
+        setStatus(note, "Cancellato da Modal. Finché non chiudi la pagina puoi riscaricarlo da qui.");
+      } catch (error) {
+        deleted = false; // un altro clic riprova
+        setStatus(note, `Non cancellato da Modal: ${error.message}`, true);
+      }
+    });
+  }
+  card.body.replaceChildren(video, link, note);
 }
 
 function offerVideo(card, jobId) {
@@ -702,7 +719,7 @@ function offerVideo(card, jobId) {
     try {
       await showVideo(card, jobId);
     } catch (error) {
-      showError(card, error.status === 404 ? "Video non più disponibile (conservati 7 giorni)." : error.message);
+      showError(card, error.status === 404 ? "Video non più disponibile: già scaricato, o sostituito da una nuova generazione." : error.message);
     }
   });
   card.body.replaceChildren(button);
