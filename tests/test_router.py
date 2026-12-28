@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -45,6 +46,12 @@ def _install_stubs():
         def reload(self):
             pass
 
+        def listdir(self, *_args, **_kw):
+            return []
+
+        def remove_file(self, *_args, **_kw):
+            pass
+
     class _App:
         def __init__(self, *_args, **_kw):
             pass
@@ -64,6 +71,7 @@ def _install_stubs():
     modal.Cls = _Cls
     modal.concurrent = lambda **_kw: (lambda fn: fn)
     modal.asgi_app = lambda **_kw: (lambda fn: fn)
+    modal.exception = types.SimpleNamespace(NotFoundError=type("NotFoundError", (Exception,), {}))
     sys.modules["modal"] = modal
 
     class HTTPException(Exception):
@@ -84,6 +92,9 @@ def _install_stubs():
 
         def post(self, path):
             return lambda fn: self.routes.__setitem__(("POST", path), fn) or fn
+
+        def delete(self, path):
+            return lambda fn: self.routes.__setitem__(("DELETE", path), fn) or fn
 
     fastapi = types.ModuleType("fastapi")
     fastapi.Depends = lambda x: x
@@ -150,6 +161,57 @@ class RouterErosTests(unittest.TestCase):
         self.assertEqual(eros["samplers"], ["euler", "res_multistep", "lcm"])
         self.assertEqual(eros["m3"], [0.0, 0.2, 0.4, 0.6])
         self.assertEqual(eros["resolutions"], ["896x512", "1344x768"])
+
+    def _fake_volume(self, mod, files, broken=()):
+        class _Volume:
+            def listdir(self, _path):
+                return [types.SimpleNamespace(path=p, mtime=t) for p, t in files.items()]
+
+            def remove_file(self, path):
+                if path in broken:
+                    raise RuntimeError("rotto")
+                if path not in files:
+                    raise mod.modal.exception.NotFoundError()
+                del files[path]
+
+        mod.outputs = _Volume()
+
+    def test_new_job_deletes_previous_videos_only_after_start(self):
+        mod = self._load()
+        future = int(time.time()) + 3600
+        files = {"a.mp4": 1, "rotto.mp4": 1, "b.mp4": 1, "note.txt": 1, "nuovo.mp4": future}
+        self._fake_volume(mod, files, broken={"rotto.mp4"})
+        before = dict(files)
+
+        def fail(*_args):
+            raise RuntimeError("Modal non risponde")
+
+        mod.generate = types.SimpleNamespace(spawn=fail)
+        web = mod.api()
+        create = web.routes[("POST", "/jobs")]
+        JobRequest = create.__annotations__["req"]
+        with self.assertRaises(Exception):
+            create(JobRequest(prompt="x", duration=999, model="test"))
+        self.assertEqual(files, before)  # richiesta rifiutata
+        with self.assertRaises(RuntimeError):
+            create(JobRequest(prompt="x", model="test"))
+        self.assertEqual(files, before)  # lavoro non partito
+        mod.generate = types.SimpleNamespace(spawn=lambda *_a: types.SimpleNamespace(object_id="fc-1"))
+        self.assertEqual(create(JobRequest(prompt="x", model="test"))["job_id"], "fc-1")
+        self.assertEqual(set(files), {"rotto.mp4", "note.txt", "nuovo.mp4"})
+
+    def test_delete_video(self):
+        mod = self._load()
+        files = {"fc-1.mp4": 1, "fc-2.mp4": 1, "fc-3.mp4": 1}
+        self._fake_volume(mod, files, broken={"fc-3.mp4"})
+        delete = mod.api().routes[("DELETE", "/jobs/{job_id}/video")]
+        self.assertEqual(delete("fc-1"), {"deleted": True})
+        self.assertEqual(delete("fc-1"), {"deleted": True})  # ripetibile
+        self.assertEqual(set(files), {"fc-2.mp4", "fc-3.mp4"})
+        for job_id, code in (("../x", 400), ("g-123", 400), ("fc-3", 502)):
+            with self.assertRaises(sys.modules["fastapi"].HTTPException) as ctx:
+                delete(job_id)
+            self.assertEqual(ctx.exception.status_code, code)
 
     def test_create_job_validation_and_spawn(self):
         mod = self._load(gpu="1", eros="1")

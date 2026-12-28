@@ -22,7 +22,6 @@ import modal
 APP_NAME = "mysogni-web"
 GPU_APP_NAME = "mysogni-gpu"
 OUTPUT_DIR = "/outputs"
-RETENTION_DAYS = 7
 ALLOWED_DURATIONS = {5, 10, 15}
 PRISM_RESOLUTIONS = {"1344x768": (1344, 768), "896x512": (896, 512)}
 ULTRAFAST_RESOLUTIONS = {"896x512": (896, 512), "672x384": (672, 384)}
@@ -323,19 +322,21 @@ def generate(prompt: str, duration: int, model: str, seed: int | None, first_fra
     }
 
 
-def _cleanup_old_outputs() -> None:
-    """Cancella i video più vecchi di RETENTION_DAYS giorni."""
-    cutoff = time.time() - RETENTION_DAYS * 86400
-    removed = False
-    for path in Path(OUTPUT_DIR).glob("*.mp4"):
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-                removed = True
-        except FileNotFoundError:
-            pass
-    if removed:
-        outputs.commit()
+def _delete_outputs_before(started: float) -> None:
+    """Cancella i video già presenti quando è arrivata la richiesta del nuovo lavoro.
+
+    Usa l'API del Volume e non la cartella montata, che senza reload() può non vedere i file scritti dai worker.
+    Un errore qui non deve far fallire un lavoro già partito: i file rimasti spariscono al lavoro successivo.
+    """
+    try:
+        for entry in outputs.listdir("/"):
+            if entry.path.endswith(".mp4") and entry.mtime < int(started):
+                try:
+                    outputs.remove_file(entry.path)
+                except Exception as exc:  # già cancellato, o errore su un solo file: si prosegue con gli altri
+                    print(f"Video non cancellato: {type(exc).__name__}")
+    except Exception as exc:
+        print(f"Pulizia dei video non riuscita: {type(exc).__name__}")
 
 
 # Autenticazione: token bearer custodito nel secret Modal "mysogni-web-auth" (chiave API_TOKEN).
@@ -377,7 +378,7 @@ def api():
     web.add_middleware(
         CORSMiddleware,
         allow_origins=ALLOWED_ORIGINS,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Content-Type", "Authorization"],
     )
 
@@ -536,6 +537,7 @@ def api():
 
     @web.post("/jobs")
     def create_job(req: JobRequest):
+        started = time.time()
         models = available_models()
         entry = next((m for m in models if m["id"] == req.model), None)
         if entry is None:
@@ -557,13 +559,13 @@ def api():
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
         mode = "i2v" if first_frame_bytes is not None else "t2v"
-        _cleanup_old_outputs()
 
         if req.model == "test":
             if first_frame_bytes is not None:
                 call = generate.spawn(req.prompt, req.duration, req.model, req.seed, first_frame_bytes)
             else:
                 call = generate.spawn(req.prompt, req.duration, req.model, req.seed)
+            _delete_outputs_before(started)
             return {"job_id": call.object_id, "backend": "modal", "model": "test", "mode": mode}
 
         spec = GPU_MODELS[req.model]
@@ -627,6 +629,7 @@ def api():
         if req.backend == "google" or (req.backend == "auto" and google_backend.AUTO and google_ok and google.has_budget()):
             try:
                 job_id = google.start(config)
+                _delete_outputs_before(started)
                 return {"job_id": job_id, "backend": "google", "model": req.model, "seed": config["seed"]}
             except google_backend.Uncertain as exc:
                 # Esito ignoto: niente ripiego su Modal (rischio di doppia generazione). La pagina segue il lavoro
@@ -642,6 +645,7 @@ def api():
             call = worker().generate.spawn(config, first_frame_bytes)
         else:
             call = worker().generate.spawn(config)
+        _delete_outputs_before(started)
         return {"job_id": call.object_id, "backend": "modal", "model": req.model, "seed": config["seed"], "mode": mode}
 
     @web.get("/jobs/{job_id}")
@@ -681,5 +685,20 @@ def api():
         if not path.exists():
             raise HTTPException(404, "Video non disponibile")
         return FileResponse(path, media_type="video/mp4", filename=f"mysogni-{job_id}.mp4")
+
+    @web.delete("/jobs/{job_id}/video")
+    def delete_video(job_id: str):
+        """Chiamato dalla pagina quando si preme "Scarica il video". Solo Modal: i video Google stanno nel bucket."""
+        if not job_id.replace("-", "").isalnum():
+            raise HTTPException(400, "ID non valido")
+        if job_id.startswith("g-"):
+            raise HTTPException(400, "Cancellazione disponibile solo per i video su Modal")
+        try:
+            outputs.remove_file(f"{job_id}.mp4")
+        except (FileNotFoundError, modal.exception.NotFoundError):
+            pass  # già cancellato
+        except Exception as exc:
+            raise HTTPException(502, f"Cancellazione non riuscita ({type(exc).__name__})")
+        return {"deleted": True}
 
     return web
